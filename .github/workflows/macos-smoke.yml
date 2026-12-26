@@ -1,9 +1,26 @@
 name: check
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      project:
+        description: 选择要测试的项目
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - rumark
+          - ruterm
+      mode:
+        description: 选择测试方式（release 为下载最新正式包，source 为 clone 最新代码并编译）
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - release
+          - source
 
 permissions:
   contents: read
@@ -13,57 +30,126 @@ jobs:
     name: smoke
     runs-on: macos-latest
     steps:
-      - name: prepare
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: resolve
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.project }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -u
+          want_rumark=0
+          want_ruterm=0
+          want_release=0
+          want_source=0
+          if [ "$PROJECT" = "all" ] || [ "$PROJECT" = "rumark" ]; then want_rumark=1; fi
+          if [ "$PROJECT" = "all" ] || [ "$PROJECT" = "ruterm" ]; then want_ruterm=1; fi
+          if [ "$MODE" = "all" ] || [ "$MODE" = "release" ]; then want_release=1; fi
+          if [ "$MODE" = "all" ] || [ "$MODE" = "source" ]; then want_source=1; fi
+          do_rumark_release=0
+          do_ruterm_release=0
+          do_rumark_head=0
+          do_ruterm_head=0
+          if [ "$want_rumark" = "1" ] && [ "$want_release" = "1" ]; then do_rumark_release=1; fi
+          if [ "$want_ruterm" = "1" ] && [ "$want_release" = "1" ]; then do_ruterm_release=1; fi
+          if [ "$want_rumark" = "1" ] && [ "$want_source" = "1" ]; then do_rumark_head=1; fi
+          if [ "$want_ruterm" = "1" ] && [ "$want_source" = "1" ]; then do_ruterm_head=1; fi
+          {
+            echo "DO_RUMARK_RELEASE=${do_rumark_release}"
+            echo "DO_RUTERM_RELEASE=${do_ruterm_release}"
+            echo "DO_RUMARK_HEAD=${do_rumark_head}"
+            echo "DO_RUTERM_HEAD=${do_ruterm_head}"
+          } >> "$GITHUB_ENV"
+          echo "project=${PROJECT} mode=${MODE}"
+          echo "rumark_release=${do_rumark_release} ruterm_release=${do_ruterm_release} rumark_head=${do_rumark_head} ruterm_head=${do_ruterm_head}"
+
+      - name: install rust
+        if: ${{ inputs.mode == 'all' || inputs.mode == 'source' }}
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: prepare releases
         id: fetch
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh release view latest --repo launcher-rs/rumark --json tagName --jq '.tagName' 2>/dev/null || true)
-          source='latest'
-          if [ -z "$tag" ]; then
-            tag=$(gh release list --repo launcher-rs/rumark --limit 30 --order desc \
+          set -u
+          resolve_tag() {
+            local repo="$1"
+            local tag
+            tag=$(gh release view latest --repo "$repo" --json tagName --jq '.tagName' 2>/dev/null || true)
+            if [ -n "$tag" ]; then
+              echo "${tag}|latest"
+              return 0
+            fi
+            tag=$(gh release list --repo "$repo" --limit 30 --order desc \
               --json tagName --jq '[.[] | select(.tagName | startswith("v"))] | .[0].tagName')
-            source='formal'
-          fi
-          if [ -z "$tag" ]; then
-            echo "::error::no release found"
+            if [ -n "$tag" ]; then
+              echo "${tag}|formal"
+              return 0
+            fi
+            echo "::error::no release found for ${repo}"
             exit 1
-          fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "source=${source}" >> "$GITHUB_OUTPUT"
-          echo "target=${tag} (${source})"
-          mkdir -p "$RUNNER_TEMP/rumark_pkg"
-          gh release download "$tag" --repo launcher-rs/rumark \
-            --pattern 'rumark-macos-aarch64.tar.gz' --dir "$RUNNER_TEMP/rumark_pkg"
-          mkdir -p "$RUNNER_TEMP/rumark_app"
-          tar -xzf "$RUNNER_TEMP/rumark_pkg/rumark-macos-aarch64.tar.gz" -C "$RUNNER_TEMP/rumark_app"
-          chmod +x "$RUNNER_TEMP/rumark_app/rumark"
-          file "$RUNNER_TEMP/rumark_app/rumark"
-          codesign -dv --verbose=2 "$RUNNER_TEMP/rumark_app/rumark" 2>&1 | head -12 || true
+          }
 
-      - name: run
+          fetch_pkg() {
+            local repo="$1"
+            local prefix="$2"
+            local out tag source
+            out=$(resolve_tag "$repo")
+            tag="${out%%|*}"
+            source="${out##*|}"
+            echo "${prefix}_tag=${tag}" >> "$GITHUB_OUTPUT"
+            echo "${prefix}_source=${source}" >> "$GITHUB_OUTPUT"
+            echo "${prefix}=${tag} (${source})"
+            mkdir -p "$RUNNER_TEMP/${prefix}_pkg"
+            gh release download "$tag" --repo "$repo" \
+              --pattern "${prefix}-macos-aarch64.tar.gz" --dir "$RUNNER_TEMP/${prefix}_pkg"
+            mkdir -p "$RUNNER_TEMP/${prefix}_app"
+            tar -xzf "$RUNNER_TEMP/${prefix}_pkg/${prefix}-macos-aarch64.tar.gz" -C "$RUNNER_TEMP/${prefix}_app"
+            chmod +x "$RUNNER_TEMP/${prefix}_app/${prefix}"
+            file "$RUNNER_TEMP/${prefix}_app/${prefix}"
+          }
+
+          if [ "$DO_RUMARK_RELEASE" = "1" ]; then
+            fetch_pkg launcher-rs/rumark rumark
+          fi
+          if [ "$DO_RUTERM_RELEASE" = "1" ]; then
+            fetch_pkg launcher-rs/ruterm ruterm
+          fi
+
+      - name: build head
         shell: bash
         run: |
           set -u
-          sample="$RUNNER_TEMP/render-sample.md"
-          if curl -fsSL https://raw.githubusercontent.com/cyberdoors/macos_ceshi/main/README.md -o "$sample"; then
-            "$RUNNER_TEMP/rumark_app/rumark" "$sample" > "$RUNNER_TEMP/rumark.log" 2>&1 &
-          else
-            "$RUNNER_TEMP/rumark_app/rumark" > "$RUNNER_TEMP/rumark.log" 2>&1 &
+          if [ "$DO_RUMARK_HEAD" = "1" ]; then
+            echo "clone + build rumark head"
+            git clone --depth 1 https://github.com/launcher-rs/rumark.git "$RUNNER_TEMP/rumark_head"
+            cd "$RUNNER_TEMP/rumark_head"
+            cargo build -p rumark
+            ls -lh target/debug/rumark
           fi
-          pid=$!
-          sleep 5
-          alive=0
-          if kill -0 "$pid" 2>/dev/null; then
-            alive=1
-            echo "ALIVE=1" >> "$GITHUB_ENV"
-            echo "process alive PID=${pid}"
-          else
-            echo "ALIVE=0" >> "$GITHUB_ENV"
-            echo "::error::process exited early"
-            cat "$RUNNER_TEMP/rumark.log" || true
+          if [ "$DO_RUTERM_HEAD" = "1" ]; then
+            echo "clone + build ruterm head"
+            git clone --depth 1 https://github.com/launcher-rs/ruterm.git "$RUNNER_TEMP/ruterm_head"
+            cd "$RUNNER_TEMP/ruterm_head"
+            cargo build -p ruterm
+            ls -lh target/debug/ruterm
           fi
+
+      - name: run
+        shell: bash
+        env:
+          RUMARK_RELEASE_TAG: ${{ steps.fetch.outputs.rumark_tag }}
+          RUMARK_RELEASE_SOURCE: ${{ steps.fetch.outputs.rumark_source }}
+          RUTERM_RELEASE_TAG: ${{ steps.fetch.outputs.ruterm_tag }}
+          RUTERM_RELEASE_SOURCE: ${{ steps.fetch.outputs.ruterm_source }}
+        run: |
+          set -u
+          FAILED=0
+          sample="$GITHUB_WORKSPACE/README.md"
 
           cat > "$RUNNER_TEMP/windows.swift" <<'SWIFT'
           import CoreGraphics
@@ -76,42 +162,93 @@ jobs:
               print("\(owner) | \(name) | \(id)")
           }
           SWIFT
-          swift "$RUNNER_TEMP/windows.swift" > "$RUNNER_TEMP/windows.txt" 2>&1 || true
-          cat "$RUNNER_TEMP/windows.txt"
-
-          if ! screencapture -x "$RUNNER_TEMP/desktop.png" 2>"$RUNNER_TEMP/capture.err"; then
-            echo "::warning::screencapture failed: $(cat "$RUNNER_TEMP/capture.err")"
-          fi
-          win_id=$(grep -i rumark "$RUNNER_TEMP/windows.txt" | awk -F'|' '{print $3}' | tr -d ' ' | head -1)
-          if [ -n "$win_id" ]; then
-            echo "window id=${win_id}"
-            screencapture -x -l "$win_id" "$RUNNER_TEMP/window.png" 2>>"$RUNNER_TEMP/capture.err" || \
-              echo "::warning::window capture failed: $(cat "$RUNNER_TEMP/capture.err")"
-          fi
-          ls -lh "$RUNNER_TEMP"/*.png 2>/dev/null || true
 
           {
-            echo "## check (${{ steps.fetch.outputs.tag }} / ${{ steps.fetch.outputs.source }})"
+            echo "## check (${{ inputs.project }} / ${{ inputs.mode }})"
             echo ""
-            echo "- alive: $( [ "$alive" = "1" ] && echo yes || echo no )"
-            echo "- window: $([ -n "$win_id" ] && echo "found (ID ${win_id})" || echo 'not found')"
+            if [ "$DO_RUMARK_RELEASE" = "1" ]; then
+              echo "- rumark release: ${RUMARK_RELEASE_TAG} (${RUMARK_RELEASE_SOURCE})"
+            fi
+            if [ "$DO_RUTERM_RELEASE" = "1" ]; then
+              echo "- ruterm release: ${RUTERM_RELEASE_TAG} (${RUTERM_RELEASE_SOURCE})"
+            fi
+            if [ "$DO_RUMARK_HEAD" = "1" ]; then
+              echo "- rumark head: $(git -C "$RUNNER_TEMP/rumark_head" rev-parse --short HEAD)"
+            fi
+            if [ "$DO_RUTERM_HEAD" = "1" ]; then
+              echo "- ruterm head: $(git -C "$RUNNER_TEMP/ruterm_head" rev-parse --short HEAD)"
+            fi
             echo ""
-            echo "### windows"
-            echo '```'
-            cat "$RUNNER_TEMP/windows.txt"
-            echo '```'
-            echo ""
-            echo "### log"
-            echo '```'
-            cat "$RUNNER_TEMP/rumark.log"
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$alive" != "1" ]; then
+          run_case() {
+            local case="$1"
+            local owner="$2"
+            local bin="$3"
+            local arg="$4"
+            local pid alive=0 win_id
+            if [ -n "$arg" ]; then
+              "$bin" "$arg" > "$RUNNER_TEMP/${case}.log" 2>&1 &
+            else
+              "$bin" > "$RUNNER_TEMP/${case}.log" 2>&1 &
+            fi
+            pid=$!
+            sleep 6
+            if kill -0 "$pid" 2>/dev/null; then
+              alive=1
+              echo "${case}: alive PID=${pid}"
+            else
+              FAILED=1
+              echo "::error::${case} exited early"
+              cat "$RUNNER_TEMP/${case}.log" || true
+            fi
+            swift "$RUNNER_TEMP/windows.swift" > "$RUNNER_TEMP/${case}_windows.txt" 2>&1 || true
+            cat "$RUNNER_TEMP/${case}_windows.txt"
+            screencapture -x "$RUNNER_TEMP/desktop_${case}.png" 2>"$RUNNER_TEMP/${case}_capture.err" || true
+            win_id=$(grep -i "^${owner} |" "$RUNNER_TEMP/${case}_windows.txt" | awk -F'|' '{print $3}' | tr -d ' ' | head -1)
+            if [ -n "$win_id" ]; then
+              echo "${case}: window id=${win_id}"
+              screencapture -x -l "$win_id" "$RUNNER_TEMP/window_${case}.png" 2>>"$RUNNER_TEMP/${case}_capture.err" || true
+            else
+              echo "::warning::${case}: no window found for ${owner}"
+            fi
+            {
+              echo "### ${case}"
+              echo ""
+              echo "- alive: ${alive}"
+              echo "- window: $([ -n "$win_id" ] && echo "found (ID ${win_id})" || echo 'not found')"
+              echo ""
+              echo "windows:"
+              echo '```'
+              cat "$RUNNER_TEMP/${case}_windows.txt"
+              echo '```'
+              echo "log:"
+              echo '```'
+              cat "$RUNNER_TEMP/${case}.log"
+              echo '```'
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
             kill "$pid" 2>/dev/null || true
+            sleep 1
+          }
+
+          if [ "$DO_RUMARK_RELEASE" = "1" ]; then
+            run_case "rumark_release" "rumark" "$RUNNER_TEMP/rumark_app/rumark" "$sample"
+          fi
+          if [ "$DO_RUTERM_RELEASE" = "1" ]; then
+            run_case "ruterm_release" "ruterm" "$RUNNER_TEMP/ruterm_app/ruterm" ""
+          fi
+          if [ "$DO_RUMARK_HEAD" = "1" ]; then
+            run_case "rumark_head" "rumark" "$RUNNER_TEMP/rumark_head/target/debug/rumark" "$sample"
+          fi
+          if [ "$DO_RUTERM_HEAD" = "1" ]; then
+            run_case "ruterm_head" "ruterm" "$RUNNER_TEMP/ruterm_head/target/debug/ruterm" ""
+          fi
+
+          ls -lh "$RUNNER_TEMP"/*.png 2>/dev/null || true
+          if [ "$FAILED" != "0" ]; then
             exit 1
           fi
-          kill "$pid" 2>/dev/null || true
 
       - name: upload
         if: always()
@@ -119,9 +256,8 @@ jobs:
         with:
           name: evidence
           path: |
-            ${{ runner.temp }}/desktop.png
-            ${{ runner.temp }}/window.png
-            ${{ runner.temp }}/windows.txt
-            ${{ runner.temp }}/rumark.log
-            ${{ runner.temp }}/capture.err
+            ${{ runner.temp }}/*.png
+            ${{ runner.temp }}/*_windows.txt
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/*_capture.err
           if-no-files-found: warn
