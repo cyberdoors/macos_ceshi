@@ -47,7 +47,7 @@ jobs:
         run: |
           set -u
           sample="$RUNNER_TEMP/render-sample.md"
-          if curl -fsSL https://raw.githubusercontent.com/launcher-rs/rumark/main/docs/render-sample.md -o "$sample"; then
+          if curl -fsSL https://raw.githubusercontent.com/cyberdoors/macos_ceshi/main/README.md -o "$sample"; then
             "$RUNNER_TEMP/rumark_app/rumark" "$sample" > "$RUNNER_TEMP/rumark.log" 2>&1 &
           else
             "$RUNNER_TEMP/rumark_app/rumark" > "$RUNNER_TEMP/rumark.log" 2>&1 &
