@@ -109,8 +109,14 @@ jobs:
               --pattern "${prefix}-macos-aarch64.tar.gz" --dir "$RUNNER_TEMP/${prefix}_pkg"
             mkdir -p "$RUNNER_TEMP/${prefix}_app"
             tar -xzf "$RUNNER_TEMP/${prefix}_pkg/${prefix}-macos-aarch64.tar.gz" -C "$RUNNER_TEMP/${prefix}_app"
-            chmod +x "$RUNNER_TEMP/${prefix}_app/${prefix}"
-            file "$RUNNER_TEMP/${prefix}_app/${prefix}"
+            if [ -f "$RUNNER_TEMP/${prefix}_app/RuTerm.app/Contents/MacOS/RuTerm" ]; then
+              # 新版 macOS 包：RuTerm.app 应用包，可执行文件名 RuTerm。
+              chmod +x "$RUNNER_TEMP/${prefix}_app/RuTerm.app/Contents/MacOS/RuTerm"
+              file "$RUNNER_TEMP/${prefix}_app/RuTerm.app/Contents/MacOS/RuTerm"
+            else
+              chmod +x "$RUNNER_TEMP/${prefix}_app/${prefix}"
+              file "$RUNNER_TEMP/${prefix}_app/${prefix}"
+            fi
           }
 
           if [ "$DO_RUMARK_RELEASE" = "1" ]; then
@@ -137,6 +143,8 @@ jobs:
             cd "$RUNNER_TEMP/ruterm_head"
             cargo build -p ruterm
             ls -lh target/debug/ruterm
+            # 按仓库内脚本组装 RuTerm.app（Info.plist 可执行名 RuTerm，菜单栏才显示 RuTerm）。
+            bash scripts/bundle-macos.sh "$RUNNER_TEMP/ruterm_head/target/debug/ruterm" "$RUNNER_TEMP/ruterm_head_app"
           fi
 
       - name: run
@@ -236,13 +244,17 @@ jobs:
             run_case "rumark_release" "rumark" "$RUNNER_TEMP/rumark_app/rumark" "$sample"
           fi
           if [ "$DO_RUTERM_RELEASE" = "1" ]; then
-            run_case "ruterm_release" "ruterm" "$RUNNER_TEMP/ruterm_app/ruterm" ""
+            if [ -f "$RUNNER_TEMP/ruterm_app/RuTerm.app/Contents/MacOS/RuTerm" ]; then
+              run_case "ruterm_release" "RuTerm" "$RUNNER_TEMP/ruterm_app/RuTerm.app/Contents/MacOS/RuTerm" ""
+            else
+              run_case "ruterm_release" "ruterm" "$RUNNER_TEMP/ruterm_app/ruterm" ""
+            fi
           fi
           if [ "$DO_RUMARK_HEAD" = "1" ]; then
             run_case "rumark_head" "rumark" "$RUNNER_TEMP/rumark_head/target/debug/rumark" "$sample"
           fi
           if [ "$DO_RUTERM_HEAD" = "1" ]; then
-            run_case "ruterm_head" "ruterm" "$RUNNER_TEMP/ruterm_head/target/debug/ruterm" ""
+            run_case "ruterm_head" "RuTerm" "$RUNNER_TEMP/ruterm_head_app/RuTerm.app/Contents/MacOS/RuTerm" ""
           fi
 
           ls -lh "$RUNNER_TEMP"/*.png 2>/dev/null || true
