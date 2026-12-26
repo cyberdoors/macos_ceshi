@@ -1,0 +1,125 @@
+name: macOS 冒烟测试
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: 下载 rumark macOS 产物并启动
+    runs-on: macos-latest
+    steps:
+      - name: 下载 Rumark 最新正式版 macOS 产物
+        id: fetch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --repo launcher-rs/rumark --limit 30 --order desc \
+            --json tagName --jq '[.[] | select(.tagName | startswith("v"))] | .[0].tagName')
+          if [ -z "$tag" ]; then
+            echo "::error::未找到 launcher-rs/rumark 的 v* 正式版"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/rumark_pkg"
+          gh release download "$tag" --repo launcher-rs/rumark \
+            --pattern 'rumark-macos-aarch64.tar.gz' --dir "$RUNNER_TEMP/rumark_pkg"
+          mkdir -p "$RUNNER_TEMP/rumark_app"
+          tar -xzf "$RUNNER_TEMP/rumark_pkg/rumark-macos-aarch64.tar.gz" -C "$RUNNER_TEMP/rumark_app"
+          chmod +x "$RUNNER_TEMP/rumark_app/rumark"
+          echo "二进制信息："
+          file "$RUNNER_TEMP/rumark_app/rumark"
+          codesign -dv --verbose=2 "$RUNNER_TEMP/rumark_app/rumark" 2>&1 | head -12 || true
+
+      - name: 启动应用并采集证据
+        shell: bash
+        run: |
+          set -u
+          sample="$RUNNER_TEMP/render-sample.md"
+          if curl -fsSL https://raw.githubusercontent.com/launcher-rs/rumark/main/docs/render-sample.md -o "$sample"; then
+            "$RUNNER_TEMP/rumark_app/rumark" "$sample" > "$RUNNER_TEMP/rumark.log" 2>&1 &
+          else
+            echo "::warning::样例文档下载失败，改用空文档启动"
+            "$RUNNER_TEMP/rumark_app/rumark" > "$RUNNER_TEMP/rumark.log" 2>&1 &
+          fi
+          pid=$!
+          sleep 5
+          alive=0
+          if kill -0 "$pid" 2>/dev/null; then
+            alive=1
+            echo "ALIVE=1" >> "$GITHUB_ENV"
+            echo "进程存活（PID=$pid）"
+          else
+            echo "ALIVE=0" >> "$GITHUB_ENV"
+            echo "::error::rumark 启动后提前退出，日志："
+            cat "$RUNNER_TEMP/rumark.log" || true
+          fi
+
+          cat > "$RUNNER_TEMP/windows.swift" <<'SWIFT'
+          import CoreGraphics
+          import Foundation
+          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+          for w in list {
+              let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
+              let name = w[kCGWindowName as String] as? String ?? ""
+              let id = w[kCGWindowNumber as String] as? Int ?? 0
+              print("\(owner) | \(name) | \(id)")
+          }
+          SWIFT
+          swift "$RUNNER_TEMP/windows.swift" > "$RUNNER_TEMP/windows.txt" 2>&1 || true
+          echo "可见窗口列表："
+          cat "$RUNNER_TEMP/windows.txt"
+
+          if ! screencapture -x "$RUNNER_TEMP/desktop.png" 2>"$RUNNER_TEMP/capture.err"; then
+            echo "::warning::全屏截图失败：$(cat "$RUNNER_TEMP/capture.err")"
+          fi
+          win_id=$(grep -i rumark "$RUNNER_TEMP/windows.txt" | awk -F'|' '{print $3}' | tr -d ' ' | head -1)
+          if [ -n "$win_id" ]; then
+            echo "rumark 窗口 ID=$win_id"
+            screencapture -x -l "$win_id" "$RUNNER_TEMP/window.png" 2>>"$RUNNER_TEMP/capture.err" || \
+              echo "::warning::窗口截图失败：$(cat "$RUNNER_TEMP/capture.err")"
+          fi
+          ls -lh "$RUNNER_TEMP"/*.png 2>/dev/null || true
+
+          {
+            echo "## macOS 冒烟测试（${{ steps.fetch.outputs.tag }}）"
+            echo ""
+            echo "- 进程存活：$( [ "$alive" = "1" ] && echo '是' || echo '否' )"
+            echo "- rumark 窗口：$([ -n "$win_id" ] && echo "已找到（ID $win_id）" || echo '未找到')"
+            echo ""
+            echo "### 可见窗口"
+            echo '```'
+            cat "$RUNNER_TEMP/windows.txt"
+            echo '```'
+            echo ""
+            echo "### 应用日志"
+            echo '```'
+            cat "$RUNNER_TEMP/rumark.log"
+            echo '```'
+            echo ""
+            echo "截图见 Artifacts：`macos-smoke-evidence`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$alive" != "1" ]; then
+            kill "$pid" 2>/dev/null || true
+            exit 1
+          fi
+          kill "$pid" 2>/dev/null || true
+
+      - name: 上传截图与日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-smoke-evidence
+          path: |
+            ${{ runner.temp }}/desktop.png
+            ${{ runner.temp }}/window.png
+            ${{ runner.temp }}/windows.txt
+            ${{ runner.temp }}/rumark.log
+            ${{ runner.temp }}/capture.err
+          if-no-files-found: warn
